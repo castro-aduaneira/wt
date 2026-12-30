@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { runCapture } from "../../core/command.js";
 import { pathExists } from "../../core/fs.js";
 import { parseSupabaseStatusEnvOutput, requiredSupabaseEnvValue } from "./supabase-env.js";
@@ -271,35 +273,36 @@ export function buildTruncatePublicTablesSql(): string {
   ].join("\n");
 }
 
-async function pipeCommandToFile(input: {
+export async function pipeCommandToFile(input: {
   outputPath: string;
   command: string;
   args: string[];
   cwd: string;
 }): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const output = fs.createWriteStream(input.outputPath, { flags: "w" });
+  const tempPath = `${input.outputPath}.${process.pid}.tmp`;
+
+  try {
+    const output = fs.createWriteStream(tempPath, { flags: "w" });
+    // Opening first guarantees the cleanup below never races with file creation.
+    await once(output, "open");
+
     const child = spawn(input.command, input.args, {
       cwd: input.cwd,
       env: process.env,
       stdio: ["ignore", "pipe", "inherit"],
       shell: false,
     });
+    const [[code]] = await Promise.all([once(child, "close"), pipeline(child.stdout, output)]);
 
-    child.stdout.pipe(output);
-    child.on("error", reject);
-    output.on("error", reject);
-    child.on("exit", (code) => {
-      output.end();
+    if (code !== 0) {
+      throw new Error(`Command exited with code ${code}: ${input.command} ${input.args.join(" ")}`);
+    }
 
-      if (code === 0) {
-        resolve();
-        return;
-      }
-
-      reject(new Error(`Command exited with code ${code}: ${input.command} ${input.args.join(" ")}`));
-    });
-  });
+    await fsp.rename(tempPath, input.outputPath);
+  } catch (error) {
+    await fsp.rm(tempPath, { force: true });
+    throw error;
+  }
 }
 
 async function pipeFileToCommand(input: {
