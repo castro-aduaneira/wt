@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -271,35 +273,39 @@ export function buildTruncatePublicTablesSql(): string {
   ].join("\n");
 }
 
-async function pipeCommandToFile(input: {
+export async function pipeCommandToFile(input: {
   outputPath: string;
   command: string;
   args: string[];
   cwd: string;
 }): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const output = fs.createWriteStream(input.outputPath, { flags: "w" });
-    const child = spawn(input.command, input.args, {
-      cwd: input.cwd,
-      env: process.env,
-      stdio: ["ignore", "pipe", "inherit"],
-      shell: false,
-    });
+  const tempPath = `${input.outputPath}.${randomUUID()}.tmp`;
+  const output = await fsp.open(tempPath, "wx");
 
-    child.stdout.pipe(output);
-    child.on("error", reject);
-    output.on("error", reject);
-    child.on("exit", (code) => {
-      output.end();
+  try {
+    try {
+      // The command writes to the file itself, so a full disk fails the command.
+      const child = spawn(input.command, input.args, {
+        cwd: input.cwd,
+        env: process.env,
+        stdio: ["ignore", output.fd, "inherit"],
+        shell: false,
+      });
+      const [code] = await once(child, "close");
 
-      if (code === 0) {
-        resolve();
-        return;
+      if (code !== 0) {
+        throw new Error(`Command exited with code ${code}: ${input.command} ${input.args.join(" ")}`);
       }
+    } finally {
+      await output.close();
+    }
 
-      reject(new Error(`Command exited with code ${code}: ${input.command} ${input.args.join(" ")}`));
-    });
-  });
+    await fsp.rename(tempPath, input.outputPath);
+  } catch (error) {
+    // A cleanup failure must not hide why the dump failed.
+    await fsp.rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 async function pipeFileToCommand(input: {
