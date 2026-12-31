@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
 import { runCapture } from "../../core/command.js";
 import { pathExists } from "../../core/fs.js";
 import { parseSupabaseStatusEnvOutput, requiredSupabaseEnvValue } from "./supabase-env.js";
@@ -279,28 +279,31 @@ export async function pipeCommandToFile(input: {
   args: string[];
   cwd: string;
 }): Promise<void> {
-  const tempPath = `${input.outputPath}.${process.pid}.tmp`;
+  const tempPath = `${input.outputPath}.${randomUUID()}.tmp`;
+  const output = await fsp.open(tempPath, "wx");
 
   try {
-    const output = fs.createWriteStream(tempPath, { flags: "w" });
-    // Opening first guarantees the cleanup below never races with file creation.
-    await once(output, "open");
+    try {
+      // The command writes to the file itself, so a full disk fails the command.
+      const child = spawn(input.command, input.args, {
+        cwd: input.cwd,
+        env: process.env,
+        stdio: ["ignore", output.fd, "inherit"],
+        shell: false,
+      });
+      const [code] = await once(child, "close");
 
-    const child = spawn(input.command, input.args, {
-      cwd: input.cwd,
-      env: process.env,
-      stdio: ["ignore", "pipe", "inherit"],
-      shell: false,
-    });
-    const [[code]] = await Promise.all([once(child, "close"), pipeline(child.stdout, output)]);
-
-    if (code !== 0) {
-      throw new Error(`Command exited with code ${code}: ${input.command} ${input.args.join(" ")}`);
+      if (code !== 0) {
+        throw new Error(`Command exited with code ${code}: ${input.command} ${input.args.join(" ")}`);
+      }
+    } finally {
+      await output.close();
     }
 
     await fsp.rename(tempPath, input.outputPath);
   } catch (error) {
-    await fsp.rm(tempPath, { force: true });
+    // A cleanup failure must not hide why the dump failed.
+    await fsp.rm(tempPath, { force: true }).catch(() => {});
     throw error;
   }
 }

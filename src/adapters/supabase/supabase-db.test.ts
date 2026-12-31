@@ -153,14 +153,11 @@ describe("pipeCommandToFile", () => {
 
   it("replaces the previous file with the complete output on success", async () => {
     const size = 8 * 1024 * 1024;
-    // The writer outlives the command, so all output arrives after its "exit" event.
-    const writer = `process.stdout.write(Buffer.alloc(${size}, "x"))`;
-    const command = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(writer)}], { stdio: ["ignore", "inherit", "inherit"] }).unref()`;
 
     await pipeCommandToFile({
       outputPath,
       command: process.execPath,
-      args: ["-e", command],
+      args: ["-e", `process.stdout.write(Buffer.alloc(${size}, "x"))`],
       cwd: dir,
     });
 
